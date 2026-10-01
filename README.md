@@ -51,13 +51,20 @@ src/
     providers.ts       # provider ports + transient/permanent classification
   worker/
     handlers.ts        # processor + poison-message guard (UnrecoverableError)
-    notifications-worker.ts # worker factory: concurrency, stall detection, lifecycle logs
+    status-writer.ts   # mirrors job transitions into Postgres; routes DLQ
+    notifications-worker.ts # worker factory: concurrency, stall detection, rate limiter
     graceful.ts        # ordered shutdown w/ per-component timeout + force-kill
     index.ts           # worker entrypoint (npm run worker)
 tests/
   unit/                # fast, deterministic, no I/O
   integration/         # real Redis + Postgres; auto-skip when unreachable
-docker-compose.yml     # Redis (auth, AOF) + Postgres, both healthchecked
+scripts/
+  verify-live.mjs      # real queue+worker end-to-end checks (npm run verify)
+  send-test-email.mjs  # REAL Resend delivery (npm run email:test -- <addr>)
+docs/ARCHITECTURE.md   # how every piece works and why (design decisions)
+RUNBOOK.md             # operations: startup, DLQ triage, incidents
+Dockerfile             # multi-stage: deps → build → runtime (non-root)
+docker-compose.yml     # redis+postgres; `--profile app`: migrate→api+worker
 ```
 
 ## Failure handling (current state)
@@ -67,27 +74,49 @@ docker-compose.yml     # Redis (auth, AOF) + Postgres, both healthchecked
 - **Poison messages:** unknown job types, corrupted envelopes, and payloads the
   handler rejects fail unrecoverably on the first attempt (`UnrecoverableError`) —
   they never burn retry budget.
+- **Status persistence (Postgres is the source of truth):** the worker mirrors
+  every transition into the `jobs` table — `active→processing`,
+  `completed→completed` (final attempt count, `last_error` cleared),
+  `failed→failed` (attempt + error recorded while retries remain).
+  Writes are fire-and-forget by design: a Postgres hiccup can never flip a
+  delivered notification back into a retry (that would double-send).
+- **Dead-letter queue:** when retries are exhausted **or** the failure is a
+  poison message, the row is moved to `dead_letter` — queryable via
+  `GET /jobs?status=dead_letter` and re-triggerable via `POST /jobs/:id/retry`.
+- **Rate limiting:** `RATE_LIMIT_PER_SEC` (default 10) caps how fast the worker
+  starts jobs, protecting downstream providers; excess jobs wait in Redis.
 - **Stalled jobs:** workers check every 30s for jobs whose lock died with a
   crashed worker; max 3 stall cycles before the job is failed.
-- **Graceful shutdown:** SIGTERM/SIGINT drain the worker before closing Redis;
-  each component gets its own timeout with a force-kill fallback.
+- **Graceful shutdown:** SIGTERM/SIGINT drain the worker, then close Postgres,
+  then Redis; each component gets its own timeout with a force-kill fallback.
+- **Containerized (NFR5):** one multi-stage image, three roles — `make app`
+  runs migrations first, then starts the API and worker (compose health-gated).
 
 ## Development
 
 ```bash
 make install        # npm install
 make up             # start Redis + Postgres (docker compose)
-make migrate        # apply the database schema (idempotent)
+make migrate        # apply the database schema (idempotent, host-run)
+make app            # full stack in docker: migrate → api + worker
+make down-all       # stop infra AND app containers
 make test           # unit + integration (integration skips if services are down)
 make test-unit      # unit only
 make lint           # eslint
 make typecheck      # tsc --noEmit (strict)
 npm run api         # run the API (POST /jobs, GET /jobs/:id, GET /health, ...)
 npm run worker      # run the worker against local Redis
+npm run verify      # real queue+worker end-to-end checks (no Postgres needed)
+npm run email:test -- you@example.com   # real Resend delivery through the pipeline
 ```
 
 Copy `.env.example` to `.env` before running the service. Integration tests read
 `TEST_REDIS_URL` (default `redis://:nds_dev_password@localhost:6379`).
+
+Key environment variables: `REDIS_URL`, `DATABASE_URL` (worker writes job status
+here), `API_KEY`, `RESEND_API_KEY` + `EMAIL_FROM` (email handler),
+`RATE_LIMIT_PER_SEC` (delivery throttle, default 10/s), `WORKER_CONCURRENCY`
+(default 5).
 
 ## Commit conventions
 
