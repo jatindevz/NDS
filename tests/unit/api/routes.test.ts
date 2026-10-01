@@ -60,6 +60,9 @@ function memoryStore(jobs: JobRecord[] = []): JobsStore & { jobs: JobRecord[] } 
     async findById(id) {
       return jobs.find((j) => j.id === id) ?? null;
     },
+    async findByIdempotencyKey(key) {
+      return jobs.find((j) => j.idempotencyKey === key) ?? null;
+    },
     async listByStatus(status) {
       return jobs.filter((j) => status === undefined || j.status === status);
     },

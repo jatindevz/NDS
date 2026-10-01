@@ -2,6 +2,8 @@ import type { Redis } from 'ioredis';
 import { loadConfig } from '../config.js';
 import { buildLogger } from '../lib/logger.js';
 import { createRedisClient } from '../lib/redis.js';
+import { createDbPool, asQueryRunner, pingDatabase, closeDbPool } from '../db/client.js';
+import { createPgJobsStore } from '../db/jobs.repository.js';
 import { createNotificationsWorker } from './notifications-worker.js';
 import { registerGracefulShutdown } from './graceful.js';
 import { buildHandlerRegistry } from '../handlers/registry.js';
@@ -38,16 +40,32 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
+  // Postgres is the source of truth for status; a worker that cannot write
+  // status is half-up, so fail fast here rather than degrade silently.
+  const db = createDbPool({ databaseUrl: config.databaseUrl, logger });
+  try {
+    await pingDatabase(asQueryRunner(db));
+  } catch (err) {
+    logger.fatal({ err }, 'cannot reach postgres at startup — failing fast');
+    await closeDbPool(db).catch(() => {});
+    void redis.quit().catch(() => redis.disconnect());
+    process.exit(1);
+  }
+  const store = createPgJobsStore(asQueryRunner(db));
+
   const worker = createNotificationsWorker({
     connection: redis,
     registry,
     logger,
     concurrency: config.workerConcurrency,
+    rateLimitPerSec: config.rateLimitPerSec,
+    store,
   });
 
   registerGracefulShutdown({
     components: [
       { name: 'worker', close: () => worker.close() },
+      { name: 'postgres', close: () => closeDbPool(db).then(() => undefined) },
       { name: 'redis', close: async () => void (await redis.quit()), forceKill: () => redis.disconnect() },
     ],
     signals: ['SIGTERM', 'SIGINT'],
@@ -57,7 +75,13 @@ async function main(): Promise<void> {
   });
 
   logger.info(
-    { queue: 'notifications', concurrency: config.workerConcurrency, pid: process.pid },
+    {
+      queue: 'notifications',
+      concurrency: config.workerConcurrency,
+      rateLimitPerSec: config.rateLimitPerSec,
+      statusPersistence: 'postgres',
+      pid: process.pid,
+    },
     'worker started',
   );
 }

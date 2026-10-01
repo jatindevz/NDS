@@ -19,6 +19,12 @@ const envSchema = z.object({
   /** From-address for outbound email; required for the email handler to deliver. */
   EMAIL_FROM: z.string().min(3).optional(),
   WEBHOOK_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(60_000).default(10_000),
+  /**
+   * Global delivery throttle: max jobs the worker starts per second
+   * (idea.txt: "max 10 jobs/sec"). Excess jobs stay in Redis; providers are
+   * what actually get protected. Per-destination grouping is a stretch goal.
+   */
+  RATE_LIMIT_PER_SEC: z.coerce.number().int().min(1).max(10_000).default(10),
 });
 
 export type AppConfig = {
@@ -34,6 +40,7 @@ export type AppConfig = {
   apiKey: string | undefined;
   emailFrom: string | undefined;
   webhookTimeoutMs: number;
+  rateLimitPerSec: number;
 };
 
 export class ConfigError extends Error {
@@ -65,5 +72,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     apiKey: e.API_KEY,
     emailFrom: e.EMAIL_FROM,
     webhookTimeoutMs: e.WEBHOOK_TIMEOUT_MS,
+    rateLimitPerSec: e.RATE_LIMIT_PER_SEC,
   };
 }

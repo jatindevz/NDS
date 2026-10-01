@@ -6,6 +6,7 @@ import type { Job, Worker } from 'bullmq';
 import {
   DEFAULT_MAX_STALLED_COUNT,
   DEFAULT_STALLED_INTERVAL_MS,
+  RATE_LIMIT_DURATION_MS,
   attachWorkerLifecycleLogging,
   buildNotificationsWorkerOptions,
 } from '../../../src/worker/notifications-worker.js';
@@ -42,6 +43,17 @@ describe('buildNotificationsWorkerOptions', () => {
     });
     expect(opts.stalledInterval).toBe(5_000);
     expect(opts.maxStalledCount).toBe(1);
+  });
+
+  it('applies the delivery rate limiter when configured', () => {
+    const opts = buildNotificationsWorkerOptions({ concurrency: 5, rateLimitPerSec: 25 });
+    expect(opts.limiter).toEqual({ max: 25, duration: RATE_LIMIT_DURATION_MS });
+    expect(RATE_LIMIT_DURATION_MS).toBe(1_000);
+  });
+
+  it('omits the limiter when no rate limit is configured (queue-only mode)', () => {
+    const opts = buildNotificationsWorkerOptions({ concurrency: 5 });
+    expect(opts.limiter).toBeUndefined();
   });
 });
 

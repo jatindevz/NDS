@@ -85,6 +85,19 @@ describe('loadConfig', () => {
     expect(loadConfig().webhookTimeoutMs).toBe(2_500);
   });
 
+  it('applies the delivery rate limit default and accepts overrides', () => {
+    setValidEnv();
+    expect(loadConfig().rateLimitPerSec).toBe(10);
+    process.env.RATE_LIMIT_PER_SEC = '50';
+    expect(loadConfig().rateLimitPerSec).toBe(50);
+  });
+
+  it('rejects a non-positive RATE_LIMIT_PER_SEC', () => {
+    setValidEnv();
+    process.env.RATE_LIMIT_PER_SEC = '0';
+    expect(() => loadConfig()).toThrow(/RATE_LIMIT_PER_SEC/);
+  });
+
   it('rejects an out-of-range WEBHOOK_TIMEOUT_MS', () => {
     setValidEnv();
     process.env.WEBHOOK_TIMEOUT_MS = '10';

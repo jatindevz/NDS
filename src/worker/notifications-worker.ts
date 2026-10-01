@@ -6,9 +6,13 @@ import {
   notificationsQueueSettings,
 } from '../queues/notifications.js';
 import { buildProcessor, type HandlerRegistry } from './handlers.js';
+import { attachPostgresStatusWriter } from './status-writer.js';
+import type { JobsStore } from '../db/jobs.repository.js';
 
 export const DEFAULT_STALLED_INTERVAL_MS = 30_000;
 export const DEFAULT_MAX_STALLED_COUNT = 3;
+/** Delivery throttle window: RATE_LIMIT_PER_SEC jobs may START per second. */
+export const RATE_LIMIT_DURATION_MS = 1_000;
 
 export type WorkerTuning = Omit<WorkerOptions, 'connection'>;
 
@@ -16,6 +20,7 @@ export function buildNotificationsWorkerOptions(opts: {
   concurrency: number;
   stalledIntervalMs?: number;
   maxStalledCount?: number;
+  rateLimitPerSec?: number;
   prefix?: string;
 }): WorkerTuning {
   return {
@@ -24,6 +29,12 @@ export function buildNotificationsWorkerOptions(opts: {
     stalledInterval: opts.stalledIntervalMs ?? DEFAULT_STALLED_INTERVAL_MS,
     maxStalledCount: opts.maxStalledCount ?? DEFAULT_MAX_STALLED_COUNT,
     settings: notificationsQueueSettings,
+    // Worker-side limiter: throttles how fast jobs START (downstream
+    // providers are protected); excess jobs simply wait in Redis. A queue-
+    // side limiter would instead delay adds, which is not what we want.
+    ...(opts.rateLimitPerSec !== undefined
+      ? { limiter: { max: opts.rateLimitPerSec, duration: RATE_LIMIT_DURATION_MS } }
+      : {}),
   };
 }
 
@@ -41,7 +52,14 @@ export function createNotificationsWorker(deps: {
   concurrency: number;
   stalledIntervalMs?: number;
   maxStalledCount?: number;
+  rateLimitPerSec?: number;
   prefix?: string;
+  /**
+   * Postgres jobs store. When given, every lifecycle transition is mirrored
+   * into the jobs table (processing/completed/failed/dead_letter). Omitted
+   * in queue-only mode (unit tests, live verification without a database).
+   */
+  store?: JobsStore;
 }): Worker {
   const worker = new Worker(
     NOTIFICATIONS_QUEUE,
@@ -51,12 +69,16 @@ export function createNotificationsWorker(deps: {
         concurrency: deps.concurrency,
         stalledIntervalMs: deps.stalledIntervalMs,
         maxStalledCount: deps.maxStalledCount,
+        rateLimitPerSec: deps.rateLimitPerSec,
         prefix: deps.prefix,
       }),
       connection: deps.connection,
     },
   );
   attachWorkerLifecycleLogging(worker, deps.logger);
+  if (deps.store) {
+    attachPostgresStatusWriter(worker, { store: deps.store, logger: deps.logger });
+  }
   return worker;
 }
 

@@ -157,6 +157,11 @@ export async function listByStatus(
 export interface JobsStore {
   createOrGetJob(input: CreateJobInput): Promise<{ job: JobRecord; created: boolean }>;
   findById(id: string): Promise<JobRecord | null>;
+  /**
+   * Worker-side status writes locate rows by idempotency key: queue job ids
+   * are auto-generated and unrelated to the postgres row id.
+   */
+  findByIdempotencyKey(key: string): Promise<JobRecord | null>;
   listByStatus(status?: JobStatus, limit?: number): Promise<JobRecord[]>;
   updateStatus(id: string, status: JobStatus, patch?: StatusPatch): Promise<JobRecord>;
 }
@@ -165,6 +170,7 @@ export function createPgJobsStore(db: QueryRunner): JobsStore {
   return {
     createOrGetJob: (input) => createOrGetJob(db, input),
     findById: (id) => findById(db, id),
+    findByIdempotencyKey: (key) => findByIdempotencyKey(db, key),
     listByStatus: (status, limit) => listByStatus(db, status, limit),
     updateStatus: (id, status, patch) => updateStatus(db, id, status, patch),
   };
