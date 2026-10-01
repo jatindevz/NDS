@@ -1,4 +1,4 @@
-.PHONY: help install up down migrate test test-unit test-integration lint typecheck format clean
+.PHONY: help install up down app down-all migrate test test-unit test-integration lint typecheck format clean
 
 help: ## Show available targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}'
@@ -11,11 +11,21 @@ up: ## Start Redis + Postgres via docker compose
 	@echo "Waiting for healthchecks..."
 	@docker compose ps
 
-down: ## Stop and remove containers (data volumes preserved)
+down: ## Stop infra containers (data volumes preserved)
 	docker compose down
 
-migrate: ## Apply database schema (idempotent)
+app: ## Build and run the full stack (migrate -> api + worker)
+	docker compose --profile app up -d --build
+	@echo "API on http://localhost:$${PORT:-3000} — see RUNBOOK.md"
+
+down-all: ## Stop infra AND app containers
+	docker compose --profile app down
+
+migrate: ## Apply database schema (idempotent; host-run)
 	npm run migrate
+
+migrate-docker: ## Apply database schema inside docker (one-shot container)
+	docker compose --profile app run --rm migrate
 
 test: ## Run all tests (integration tests skip if Redis/Postgres are down)
 	npm test

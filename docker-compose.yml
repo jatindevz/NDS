@@ -1,4 +1,5 @@
 services:
+  # ---------- infrastructure ----------
   redis:
     image: redis:7-alpine
     command: ['redis-server', '--requirepass', '${REDIS_PASSWORD:-nds_dev_password}', '--appendonly', 'yes']
@@ -29,6 +30,82 @@ services:
       timeout: 3s
       retries: 5
       start_period: 5s
+
+  # ---------- application (docker compose --profile app up -d --build) ----------
+  #
+  # One image, three roles. Migrations run as a one-shot job first; api and
+  # worker only start once it has exited 0 AND the databases are healthy.
+  # In-container hostnames (redis/postgres) replace localhost from .env;
+  # secrets are interpolated from the project .env without being baked into
+  # the image.
+
+  migrate:
+    build:
+      context: .
+      target: runtime
+    profiles: ['app']
+    command: ['node', 'dist/src/db/migrate.js']
+    environment:
+      NODE_ENV: production
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/nds
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: 'no'
+
+  api:
+    build:
+      context: .
+      target: runtime
+    profiles: ['app']
+    command: ['node', 'dist/src/api/index.js']
+    ports:
+      - '${PORT:-3000}:3000'
+    environment:
+      NODE_ENV: production
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      PORT: 3000
+      REDIS_URL: redis://:${REDIS_PASSWORD:-nds_dev_password}@redis:6379
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/nds
+      API_KEY: ${API_KEY:-}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      EMAIL_FROM: ${EMAIL_FROM:-}
+      RATE_LIMIT_PER_SEC: ${RATE_LIMIT_PER_SEC:-10}
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-5}
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      target: runtime
+    profiles: ['app']
+    command: ['node', 'dist/src/worker/index.js']
+    environment:
+      NODE_ENV: production
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      REDIS_URL: redis://:${REDIS_PASSWORD:-nds_dev_password}@redis:6379
+      DATABASE_URL: postgres://postgres:postgres@postgres:5432/nds
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      EMAIL_FROM: ${EMAIL_FROM:-}
+      RATE_LIMIT_PER_SEC: ${RATE_LIMIT_PER_SEC:-10}
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-5}
+      WEBHOOK_TIMEOUT_MS: ${WEBHOOK_TIMEOUT_MS:-10000}
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
 
 volumes:
   redis-data:

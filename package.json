@@ -18,7 +18,8 @@
     "worker": "tsx src/worker/index.ts",
     "api": "tsx src/api/index.ts",
     "migrate": "tsx src/db/migrate.ts",
-    "verify": "tsx scripts/verify-live.mjs"
+    "verify": "tsx scripts/verify-live.mjs",
+    "email:test": "tsx scripts/send-test-email.mjs"
   },
   "dependencies": {
     "@eslint/js": "^10.0.1",
