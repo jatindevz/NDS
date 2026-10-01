@@ -67,6 +67,68 @@ Dockerfile             # multi-stage: deps → build → runtime (non-root)
 docker-compose.yml     # redis+postgres; `--profile app`: migrate→api+worker
 ```
 
+## Using the API
+
+```bash
+# Health (no auth)
+curl -s http://localhost:3000/health
+
+# Send an email job (auth: bearer token = API_KEY)
+curl -s -X POST http://localhost:3000/jobs \
+  -H "Authorization: Bearer $API_KEY" \
+  -H 'content-type: application/json' \
+  -d '{
+    "type": "email",
+    "payload": { "to": "you@example.com", "subject": "Hello from NDS", "body": "Sent via the queue." },
+    "idempotency_key": "welcome-mail-001"
+  }'
+# -> 201 {"id":"<uuid>","status":"queued",...}
+#    same request again -> 200 with the SAME id (idempotent, no re-enqueue)
+
+# Send a webhook job
+curl -s -X POST http://localhost:3000/jobs \
+  -H "Authorization: Bearer $API_KEY" \
+  -H 'content-type: application/json' \
+  -d '{
+    "type": "webhook",
+    "payload": { "url": "https://example.com/hooks/nds", "event": "user.created", "data": { "id": 42 } },
+    "idempotency_key": "hook-user-42"
+  }'
+
+# Check status (queued -> processing -> completed|failed -> dead_letter)
+curl -s -H "Authorization: Bearer $API_KEY" http://localhost:3000/jobs/<job-uuid>
+
+# List / filter (all five statuses are valid filters)
+curl -s -H "Authorization: Bearer $API_KEY" 'http://localhost:3000/jobs?status=dead_letter'
+
+# Requeue a dead-lettered job (409 if it isn't dead-lettered)
+curl -s -X POST -H "Authorization: Bearer $API_KEY" http://localhost:3000/jobs/<job-uuid>/retry
+```
+
+## Manual test checklist
+
+Run through this once after `make app` (or `make up` + `npm run api` + `npm run worker`):
+
+1. **Happy path** — POST /jobs (email), then poll GET /jobs/:id until
+   `status: "completed"`, `attempts: 1`. Email arrives (own account email on
+   Resend's free plan).
+2. **Idempotency** — repeat the exact same POST: 200, same id, one delivery.
+   Two different idempotency keys with the same payload: two rows, two jobs.
+3. **Retry & backoff** — point a webhook job at a URL that returns 503 (e.g.
+   a local stub). Watch logs: two `job failed, retrying` lines ~1s then ~2s
+   apart, then dead-lettering after 5 attempts; row shows
+   `attempts: 5` + `last_error`.
+4. **Poison → DLQ** — POST a webhook with an unresolvable domain
+   (`https://no-such-domain.invalid/hook`): fails on attempt 1 (no retries
+   burned), row lands in `dead_letter`.
+5. **DLQ listing & retry** — GET /jobs?status=dead_letter shows both; POST
+   /jobs/:id/retry on one returns 200 `queued, attempts: 0`; retrying a
+   non-DLQ job returns 409.
+6. **Validation & auth** — missing bearer token: 401. `"type":"sms"`: 400.
+   Unknown job id: 404. Bad `?status=`: 400.
+7. **Health** — stop postgres container → /health flips to 503 naming
+   postgres; start it again → back to 200.
+
 ## Failure handling (current state)
 
 - **Retries:** 5 attempts, capped exponential backoff (base 1s, cap 60s, half-jitter)
