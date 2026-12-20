@@ -6,6 +6,7 @@ import type { Job, Worker } from 'bullmq';
 import type { JobRecord, JobsStore } from '../../../src/db/jobs.repository.js';
 import {
   attachPostgresStatusWriter,
+  drainStatusWrites,
   isDeadLetterFailure,
   isPoisonError,
 } from '../../../src/worker/status-writer.js';
@@ -16,9 +17,12 @@ function recordingLogger(): { logger: Logger; entries: LogEntry[] } {
   const entries: LogEntry[] = [];
   const logger = {
     child: () => logger,
-    info: (fields: Record<string, unknown>, msg: string) => entries.push({ level: 'info', msg, fields }),
-    warn: (fields: Record<string, unknown>, msg: string) => entries.push({ level: 'warn', msg, fields }),
-    error: (fields: Record<string, unknown>, msg: string) => entries.push({ level: 'error', msg, fields }),
+    info: (fields: Record<string, unknown>, msg: string) =>
+      entries.push({ level: 'info', msg, fields }),
+    warn: (fields: Record<string, unknown>, msg: string) =>
+      entries.push({ level: 'warn', msg, fields }),
+    error: (fields: Record<string, unknown>, msg: string) =>
+      entries.push({ level: 'error', msg, fields }),
   } as unknown as Logger;
   return { logger, entries };
 }
@@ -82,7 +86,12 @@ function memoryStore(jobs: JobRecord[] = []): JobsStore & { jobs: JobRecord[] } 
 }
 
 function fakeJob(data: unknown, attemptsMade = 1, maxAttempts = 5): Job {
-  return { id: 'bull-' + crypto.randomUUID(), attemptsMade, opts: { attempts: maxAttempts }, data } as unknown as Job;
+  return {
+    id: 'bull-' + crypto.randomUUID(),
+    attemptsMade,
+    opts: { attempts: maxAttempts },
+    data,
+  } as unknown as Job;
 }
 
 function envelopeFor(job: JobRecord): unknown {
@@ -193,7 +202,12 @@ describe('attachPostgresStatusWriter', () => {
     const { logger, entries } = recordingLogger();
     attachPostgresStatusWriter(worker, { store, logger });
 
-    worker.emit('failed', fakeJob(envelopeFor(job), 1, 5), new UnrecoverableError('no handler for type'), 'active');
+    worker.emit(
+      'failed',
+      fakeJob(envelopeFor(job), 1, 5),
+      new UnrecoverableError('no handler for type'),
+      'active',
+    );
     await flush();
     expect(store.jobs[0]?.status).toBe('dead_letter');
     expect(entries.some((e) => e.msg === 'job dead-lettered in postgres')).toBe(true);
@@ -273,4 +287,21 @@ describe('attachPostgresStatusWriter', () => {
     expect(store.jobs[0]?.lastError?.length).toBeLessThanOrEqual(504); // 500 + '...'
     expect(store.jobs[0]?.lastError?.endsWith('...')).toBe(true);
   });
+});
+
+it('drains slow processing writes before completion for the same dispatch', async () => {
+  const row = seed();
+  const store = memoryStore([row]);
+  const { worker } = fakeWorker();
+  const update = store.updateStatus.bind(store);
+  store.updateStatus = async (id, status, patch) => {
+    if (status === 'processing') await new Promise((resolve) => setTimeout(resolve, 20));
+    return update(id, status, patch);
+  };
+  attachPostgresStatusWriter(worker, { store, logger: recordingLogger().logger });
+  const job = fakeJob(envelopeFor(row), 1);
+  worker.emit('active', job, 'wait');
+  worker.emit('completed', job, 'ok', 'active');
+  await drainStatusWrites(worker);
+  expect(store.jobs[0]?.status).toBe('completed');
 });

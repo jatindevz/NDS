@@ -3,14 +3,14 @@ import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Pool } from 'pg';
 import { buildLogger } from '../../src/lib/logger.js';
-import { asQueryRunner, closeDbPool, createDbPool } from '../../src/db/client.js';
+import { asQueryRunner } from '../../src/db/client.js';
 import {
   createOrGetJob,
   createPgJobsStore,
   findById,
   updateStatus,
 } from '../../src/db/jobs.repository.js';
-import { runMigrations } from '../../src/db/migrate.js';
+import { createIsolatedDatabase } from './isolated-db.js';
 
 const logger = buildLogger({ level: 'fatal', pretty: false });
 const DATABASE_URL =
@@ -32,16 +32,19 @@ async function isPortOpen(host: string, port: number, timeoutMs = 1_000): Promis
 const url = new URL(DATABASE_URL);
 const dbUp = await isPortOpen(url.hostname, Number(url.port || 5432));
 
-describe.skipIf(!dbUp)('jobs repository against real postgres', () => {
+if (!dbUp) throw new Error('Start PostgreSQL before running integration tests');
+
+describe('jobs repository against real postgres', () => {
   let pool: Pool;
 
+  let database: Awaited<ReturnType<typeof createIsolatedDatabase>>;
   beforeAll(async () => {
-    await runMigrations({ databaseUrl: DATABASE_URL, logger });
-    pool = createDbPool({ databaseUrl: DATABASE_URL, logger });
+    database = await createIsolatedDatabase(DATABASE_URL, logger);
+    pool = database.pool;
   });
 
   afterAll(async () => {
-    await closeDbPool(pool);
+    await database?.close();
   });
 
   /** Unique per-run keys so concurrent runs never collide on idempotency_key. */
@@ -137,11 +140,5 @@ describe.skipIf(!dbUp)('jobs repository against real postgres', () => {
     expect(revived.status).toBe('queued');
     expect(revived.attempts).toBe(0);
     expect(revived.lastError).toBeNull();
-  });
-});
-
-describe.skipIf(dbUp)('jobs repository (skipped: postgres not reachable)', () => {
-  it('documents how to enable this suite', () => {
-    expect(true).toBe(true);
   });
 });

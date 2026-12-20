@@ -1,20 +1,69 @@
 # NDS — Job Queue & Notification Delivery Service
 
-A production-grade background job and notification delivery system: an API enqueues
-jobs into a Redis-backed BullMQ queue, workers deliver them to downstream providers
-(email via Resend, generic webhooks) with exponential-backoff retries, idempotency
-keys, per-destination rate limiting, and a dead-letter queue for undeliverable jobs.
-Postgres is the durable source of truth for job status and idempotency.
+NDS accepts email and webhook jobs through an HTTP API. PostgreSQL commits each new
+job and its dispatch record together. Workers publish pending dispatches to BullMQ
+in Redis and deliver notifications through Resend or HTTP. The queue handles retries
+and rate limiting. PostgreSQL tracks job status, idempotency keys, and dead letters.
 
-Design docs: `pdr.txt` (requirements), `TDR-job-queue-service.md` (technical design).
+## Trace order 42 from checkout to Resend
+
+Run `npm run verify` with PostgreSQL and Redis running. The first test in
+[the delivery suite](tests/integration/e2e.test.ts) uses the real API, isolated SQL
+schema, queue, worker and Resend adapter. It replaces the outgoing HTTPS call with
+two 503 responses and then a simulated acceptance. No email leaves your machine.
+Set TEST_DATABASE_URL and TEST_REDIS_URL if your test services use different ports.
+
+```json
+{
+  "type": "email",
+  "idempotency_key": "order-42-confirmation",
+  "payload": {"to":"user@example.com","subject":"Order #42 confirmed","body":"Thanks for your order."}
+}
+```
+
+1. [createApp](src/api/server.ts) mounts [buildJobsRouter](src/api/routes/jobs.ts).
+   POST /jobs checks the bearer token and calls parseJobRequest. Reuse the same
+   key when retrying a lost checkout response. Identical requests get the existing
+   ID (200). A different message with that key gets 409.
+2. [createOrGetJob](src/db/jobs.repository.ts) inserts the job and outbox entry
+   in one SQL statement. Only a new job produces a dispatch. A 201 means both
+   are recorded. Checkout can return before the email provider responds.
+3. [The worker entrypoint](src/worker/index.ts) runs a publisher alongside
+   the consumer. [publishNext](src/worker/outbox.ts) reserves one pending row
+   for five seconds, calls queue.add and deletes that row after acknowledgement.
+   The lease can expire and be reclaimed. Reusing the dispatch ID prevents
+   duplicate additions while BullMQ retains that job.
+4. [buildProcessor](src/worker/handlers.ts) validates the envelope and selects
+   registry.email. [buildHandlerRegistry](src/handlers/registry.ts) calls
+   runDelivery and the [Resend adapter](src/handlers/email.ts). The adapter
+   sends the dispatch ID in Idempotency-Key on every automatic attempt.
+5. [The status writer](src/worker/status-writer.ts) orders updates for each
+   dispatch within one worker. GET /jobs/:id reads the PostgreSQL row. Completed
+   means the provider accepted the message. Inbox delivery requires separate
+   provider event tracking.
+
+### Failure drills
+
+- Redis offline before publication: PostgreSQL can accept the request while
+  /health returns 503. A load balancer may stop routing traffic on 503.
+  A worker starting offline needs a restart once Redis is available. An already
+  running worker reconnects. If Redis loses data after acknowledgement, the
+  outbox has already been cleared. Monitor pending jobs and protect Redis storage.
+- Resend times out, rate limits or returns 5xx: BullMQ retries with randomized
+  exponential delays, up to five total attempts. A permanent rejection such as
+  422 goes directly to dead_letter. Missing email credentials disable the handler.
+- After fixing the cause, POST /jobs/:id/retry creates a new dispatch ID.
+  Check provider records first if acceptance was uncertain. Deduplication has
+  a finite lifetime. Failed SQL status writes are logged and may need reconciliation.
+
 
 ## Stack
 
-- TypeScript (strict), Node.js 20+
+- TypeScript (strict), Node.js 24
 - Redis + BullMQ (queueing, backoff, DLQ, rate limiting)
 - PostgreSQL (job records, idempotency keys)
 - pino (structured JSON logs), zod (fail-fast env validation)
-- Vitest (unit + integration), GitHub Actions CI (Node 20/22 matrix)
+- Vitest (unit + integration), GitHub Actions CI (Node 22/24 matrix)
 
 ## Project layout
 
@@ -30,7 +79,7 @@ src/
   queues/
     notifications.ts   # queue name, default job options, custom backoff strategy
   services/
-    enqueue.ts         # validate-then-enqueue (HTTP handlers call this)
+    enqueue.ts         # direct producer for queue-only callers
   db/
     schema.sql         # DDL: jobs table (idempotency UNIQUE, status CHECK)
     client.ts          # pg pool factory, ping, bounded close
@@ -57,10 +106,8 @@ src/
     index.ts           # worker entrypoint (npm run worker)
 tests/
   unit/                # fast, deterministic, no I/O
-  integration/         # real Redis + Postgres; auto-skip when unreachable
-scripts/
-  verify-live.mjs      # real queue+worker end-to-end checks (npm run verify)
-  send-test-email.mjs  # REAL Resend delivery (npm run email:test -- <addr>)
+  integration/         # real Redis + Postgres; both services required
+  integration/e2e.test.ts # order 42, outage recovery, retries and rollback
 docs/ARCHITECTURE.md   # how every piece works and why (design decisions)
 RUNBOOK.md             # operations: startup, DLQ triage, incidents
 Dockerfile             # multi-stage: deps → build → runtime (non-root)
@@ -140,7 +187,7 @@ Run through this once after `make app` (or `make up` + `npm run api` + `npm run 
   every transition into the `jobs` table — `active→processing`,
   `completed→completed` (final attempt count, `last_error` cleared),
   `failed→failed` (attempt + error recorded while retries remain).
-  Writes are fire-and-forget by design: a Postgres hiccup can never flip a
+  Writes are ordered per dispatch and drained on graceful shutdown: a Postgres hiccup can never flip a
   delivered notification back into a retry (that would double-send).
 - **Dead-letter queue:** when retries are exhausted **or** the failure is a
   poison message, the row is moved to `dead_letter` — queryable via
@@ -162,14 +209,13 @@ make up             # start Redis + Postgres (docker compose)
 make migrate        # apply the database schema (idempotent, host-run)
 make app            # full stack in docker: migrate → api + worker
 make down-all       # stop infra AND app containers
-make test           # unit + integration (integration skips if services are down)
+make test           # unit + integration (requires Redis and PostgreSQL)
 make test-unit      # unit only
 make lint           # eslint
 make typecheck      # tsc --noEmit (strict)
 npm run api         # run the API (POST /jobs, GET /jobs/:id, GET /health, ...)
 npm run worker      # run the worker against local Redis
-npm run verify      # real queue+worker end-to-end checks (no Postgres needed)
-npm run email:test -- you@example.com   # real Resend delivery through the pipeline
+npm run verify      # PostgreSQL + Redis, simulated Resend HTTP responses
 ```
 
 Copy `.env.example` to `.env` before running the service. Integration tests read

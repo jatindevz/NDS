@@ -4,7 +4,6 @@ import type { Redis } from 'ioredis';
 import type { Pool } from 'pg';
 import { asQueryRunner } from '../db/client.js';
 import { createPgJobsStore } from '../db/jobs.repository.js';
-import { createNotificationsQueue } from '../queues/notifications.js';
 import { buildJobsRouter } from './routes/jobs.js';
 import { buildHealthRouter } from './routes/health.js';
 import { errorHandler, notFoundHandler } from './error-middleware.js';
@@ -36,8 +35,6 @@ export function createApp(deps: ApiServerDeps): Express {
   app.use(
     buildJobsRouter({
       store: createPgJobsStore(asQueryRunner(deps.db)),
-      queue: createNotificationsQueue(deps.redis),
-      logger: deps.logger,
       apiKey: deps.config.apiKey,
     }),
   );

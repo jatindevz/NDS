@@ -1,3 +1,6 @@
+import { drainStatusWrites } from './status-writer.js';
+import { createNotificationsQueue } from '../queues/notifications.js';
+import { startOutboxPublisher } from './outbox.js';
 import type { Redis } from 'ioredis';
 import { loadConfig } from '../config.js';
 import { buildLogger } from '../lib/logger.js';
@@ -33,6 +36,7 @@ async function main(): Promise<void> {
     redis = await createRedisClient({
       url: config.redisUrl,
       connectTimeoutMs: 5_000,
+      keepReconnecting: true,
       logger,
     });
   } catch (err) {
@@ -62,11 +66,24 @@ async function main(): Promise<void> {
     store,
   });
 
+  const queue = createNotificationsQueue(redis);
+  // BullMQ emits queue errors outside queue.add(). Keep the publisher alive
+  // so the durable outbox can replay pending dispatches after Redis recovers.
+  queue.on('error', (err) => logger.error({ err }, 'Queue connection error'));
+  const publisher = startOutboxPublisher(asQueryRunner(db), queue, logger);
+
   registerGracefulShutdown({
     components: [
+      { name: 'outbox', close: () => publisher.close() },
+      { name: 'queue', close: () => queue.close() },
       { name: 'worker', close: () => worker.close() },
-      { name: 'postgres', close: () => closeDbPool(db).then(() => undefined) },
-      { name: 'redis', close: async () => void (await redis.quit()), forceKill: () => redis.disconnect() },
+      { name: 'status writes', close: () => drainStatusWrites(worker) },
+      { name: 'postgres', close: () => db.end() },
+      {
+        name: 'redis',
+        close: async () => void (await redis.quit()),
+        forceKill: () => redis.disconnect(),
+      },
     ],
     signals: ['SIGTERM', 'SIGINT'],
     timeoutMs: config.gracefulShutdownTimeoutMs,

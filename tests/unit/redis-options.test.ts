@@ -41,4 +41,11 @@ describe('buildRedisOptions', () => {
     const opts = buildRedisOptions({ url: 'redis://localhost', connectTimeoutMs: 1_234 });
     expect(opts.connectTimeout).toBe(1_234);
   });
+
+  it('keeps worker publishers reconnecting after a sustained Redis outage', () => {
+    const opts = buildRedisOptions({
+      url: 'redis://localhost', connectTimeoutMs: 5_000, keepReconnecting: true,
+    });
+    expect(opts.retryStrategy?.(100)).toBeTypeOf('number');
+  });
 });

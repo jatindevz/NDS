@@ -173,6 +173,7 @@ export function buildWebhookHandler(deps: {
     const response = await deps.httpClient
       .fetch(url, {
         method: 'POST',
+        redirect: 'manual',
         headers: {
           'content-type': 'application/json',
           'x-idempotency-key': ctx.idempotencyKey,
@@ -186,13 +187,13 @@ export function buildWebhookHandler(deps: {
       });
 
     if (!response.ok) {
-      const message = `webhook ${url} returned ${response.status}`;
+      const message = `webhook returned ${response.status}`;
       if (classifyHttpStatus(response.status) === 'permanent') {
         // 4xx (bad URL, gone, rejected): retrying can never succeed — poison.
         throw new InvalidJobError(message);
       }
       throw new ProviderFailure('transient', message);
     }
-    ctx.logger.debug({ url, event }, 'webhook delivered');
+    ctx.logger.debug({ event }, 'webhook delivered');
   };
 }

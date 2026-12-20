@@ -14,9 +14,7 @@ export function buildResendEmailProvider(deps: {
   if (!deps.apiKey || !deps.from) {
     // Fail loud and unrecoverable: a worker started without credentials must
     // not "succeed" by silently doing nothing (worker/index.ts precedent).
-    throw new Error(
-      'email handler requires RESEND_API_KEY and EMAIL_FROM to be configured',
-    );
+    throw new Error('email handler requires RESEND_API_KEY and EMAIL_FROM to be configured');
   }
   const http = deps.httpClient ?? { fetch: (url, init) => fetch(url, init) };
 
@@ -26,7 +24,10 @@ export function buildResendEmailProvider(deps: {
       try {
         response = await http.fetch('https://api.resend.com/emails', {
           method: 'POST',
+          signal: AbortSignal.timeout(10000),
+          redirect: 'error',
           headers: {
+            ...(input.deliveryKey ? { 'Idempotency-Key': input.deliveryKey } : {}),
             authorization: `Bearer ${deps.apiKey}`,
             'content-type': 'application/json',
           },
@@ -38,17 +39,21 @@ export function buildResendEmailProvider(deps: {
           }),
         });
       } catch (err) {
-        throw new ProviderFailure('transient', `resend request failed: ${String(err)}`, { cause: err });
+        throw new ProviderFailure('transient', `resend request failed: ${String(err)}`, {
+          cause: err,
+        });
       }
       if (!response.ok) {
-        const detail = await response.text().catch(() => '');
+        // Never copy provider response bodies into logs or the public last_error field.
+        await response.body?.cancel().catch(() => {});
         throw new ProviderFailure(
           classifyHttpStatus(response.status),
-          `resend returned ${response.status}${detail ? `: ${detail.slice(0, 200)}` : ''}`,
+          `resend returned ${response.status}`,
         );
       }
       const body = (await response.json().catch(() => ({}))) as { id?: string };
-      return { id: body.id ?? '' };
+      if (!body?.id) throw new ProviderFailure('transient', 'Resend response missing message ID');
+      return { id: body.id };
     },
   };
 }

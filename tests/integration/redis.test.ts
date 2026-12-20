@@ -10,7 +10,7 @@ const REDIS_URL = process.env.TEST_REDIS_URL ?? 'redis://:nds_dev_password@local
 
 /**
  * Probe the port once before loading the suite: if Redis isn't running
- * (e.g. no Docker on this machine), skip instead of failing CI.
+ * fail early with a clear setup error.
  */
 async function isPortOpen(host: string, port: number, timeoutMs = 1_000): Promise<boolean> {
   return new Promise((resolve) => {
@@ -28,7 +28,9 @@ async function isPortOpen(host: string, port: number, timeoutMs = 1_000): Promis
 const url = new URL(REDIS_URL);
 const redisUp = await isPortOpen(url.hostname, Number(url.port || 6379));
 
-describe.skipIf(!redisUp)('redis integration', () => {
+if (!redisUp) throw new Error('Start Redis before running integration tests');
+
+describe('redis integration', () => {
   let client: Redis | undefined;
 
   afterAll(async () => {
@@ -56,16 +58,10 @@ describe.skipIf(!redisUp)('redis integration', () => {
   // Only meaningful against a password-protected Redis (local docker-compose).
   // CI runs Redis passwordless, so there is no credential to get wrong.
   it.skipIf(!url.password)('rejects bad credentials quickly instead of hanging', async () => {
-    const badUrl = REDIS_URL.replace(/:([^@]*)@/, ':definitely-wrong-password@');
+    const badUrl = new URL(REDIS_URL);
+    badUrl.password = 'definitely-wrong-password';
     await expect(
-      createRedisClient({ url: badUrl, connectTimeoutMs: 3_000, logger }),
-    ).rejects.toThrow(/auth|invalid password|noauth/i);
-  });
-});
-
-describe.skipIf(redisUp)('redis integration (skipped: redis not reachable)', () => {
-  it('documents how to enable this suite', () => {
-    // Info for the developer: run `docker compose up -d redis` to enable these tests.
-    expect(true).toBe(true);
+      createRedisClient({ url: badUrl.href, connectTimeoutMs: 3_000, logger }),
+    ).rejects.toThrow(/wrongpass|auth|invalid password/i);
   });
 });

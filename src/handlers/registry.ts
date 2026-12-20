@@ -19,19 +19,28 @@ export type RegistryBuildResult = {
   warnings: string[];
 };
 
-export function buildHandlerRegistry(deps: { config: AppConfig; logger: Logger }): RegistryBuildResult {
+export function buildHandlerRegistry(deps: {
+  config: AppConfig;
+  // Tests replace only the HTTP boundary. The real worker uses fetch.
+  emailHttp?: { fetch(url: string, init: RequestInit): Promise<Response> };
+  logger: Logger;
+}): RegistryBuildResult {
   const registry: HandlerRegistry = {};
   const warnings: string[] = [];
 
   if (deps.config.resendApiKey && deps.config.emailFrom) {
     const emailProvider: EmailProvider = buildResendEmailProvider({
       apiKey: deps.config.resendApiKey,
+      httpClient: deps.emailHttp,
       from: deps.config.emailFrom,
     });
     const emailHandler: NotificationHandler = async (payload, ctx: HandlerContext) => {
       const p = payload as { to: string; subject: string; body: string };
-      await runDelivery(() => emailProvider.send({ from: deps.config.emailFrom as string, ...p }));
-      ctx.logger.info({ to: p.to }, 'email dispatched to provider');
+      // Automatic retries share the BullMQ dispatch ID. A manual retry gets a new ID.
+      await runDelivery(() =>
+        emailProvider.send({ from: deps.config.emailFrom as string, ...p, deliveryKey: ctx.jobId }),
+      );
+      ctx.logger.info({ channel: 'email' }, 'email dispatched to provider');
     };
     registry.email = emailHandler;
   } else {
@@ -41,11 +50,12 @@ export function buildHandlerRegistry(deps: { config: AppConfig; logger: Logger }
     warnings.push('email handler disabled: RESEND_API_KEY and EMAIL_FROM must both be set');
   }
 
-  registry.webhook = buildWebhookHandler({
+  const deliverWebhook = buildWebhookHandler({
     httpClient: { fetch: (url, init) => fetch(url, init) },
     timeoutMs: deps.config.webhookTimeoutMs,
     logger: deps.logger,
   });
 
+  registry.webhook = deliverWebhook;
   return { registry, warnings };
 }

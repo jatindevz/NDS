@@ -27,7 +27,7 @@ migrate: ## Apply database schema (idempotent; host-run)
 migrate-docker: ## Apply database schema inside docker (one-shot container)
 	docker compose --profile app run --rm migrate
 
-test: ## Run all tests (integration tests skip if Redis/Postgres are down)
+test: ## Run all tests (requires PostgreSQL and Redis)
 	npm test
 
 test-unit: ## Run unit tests only

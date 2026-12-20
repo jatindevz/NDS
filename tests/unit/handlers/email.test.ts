@@ -20,6 +20,7 @@ describe('buildResendEmailProvider', () => {
       httpClient,
     });
     const result = await provider.send({
+      deliveryKey: 'dispatch-123',
       from: 'nds@example.com',
       to: 'user@example.com',
       subject: 'Hi',
@@ -32,6 +33,7 @@ describe('buildResendEmailProvider', () => {
     ];
     expect(url).toBe('https://api.resend.com/emails');
     expect((init.headers as Record<string, string>).authorization).toBe('Bearer re_test');
+    expect(new Headers(init.headers).get('Idempotency-Key')).toBe('dispatch-123');
     const body = JSON.parse(String(init.body));
     expect(body).toEqual({ from: 'nds@example.com', to: ['user@example.com'], subject: 'Hi', text: 'Hello' });
   });

@@ -60,10 +60,14 @@ export async function createOrGetJob(
   input: CreateJobInput,
 ): Promise<{ job: JobRecord; created: boolean }> {
   const inserted = await db.query(
-    `insert into jobs (idempotency_key, type, payload, max_attempts)
-     values ($1, $2, $3::jsonb, $4)
-     on conflict (idempotency_key) do nothing
-     returning *`,
+    `with created as (
+       insert into jobs (idempotency_key, type, payload, max_attempts)
+       values ($1, $2, $3::jsonb, $4)
+       on conflict (idempotency_key) do nothing
+       returning *
+     ), dispatch as (
+       insert into notification_outbox (id, job_id) select id, id from created
+     ) select * from created`,
     [input.idempotencyKey, input.type, JSON.stringify(input.payload), input.maxAttempts ?? 5],
   );
   const row = inserted.rows[0];
@@ -77,6 +81,21 @@ export async function createOrGetJob(
     );
   }
   return { job: existing, created: false };
+}
+
+/** Claim a dead-letter retry and give it a fresh queue identity in one statement. */
+export async function retryDeadLetter(db: QueryRunner, id: string): Promise<JobRecord | null> {
+  if (!UUID_PATTERN.test(id)) return null;
+  const result = await db.query(
+    `with retried as (
+       update jobs set status = 'queued', attempts = 0, last_error = null, updated_at = now()
+       where id = $1 and status = 'dead_letter' returning *
+     ), dispatch as (
+       insert into notification_outbox (job_id) select id from retried
+     ) select * from retried`,
+    [id],
+  );
+  return result.rows[0] ? mapRow(result.rows[0]) : null;
 }
 
 export async function findByIdempotencyKey(db: QueryRunner, key: string): Promise<JobRecord | null> {
@@ -159,15 +178,18 @@ export interface JobsStore {
   findById(id: string): Promise<JobRecord | null>;
   /**
    * Worker-side status writes locate rows by idempotency key: queue job ids
-   * are auto-generated and unrelated to the postgres row id.
+   * identify individual dispatches, including manual retries.
    */
   findByIdempotencyKey(key: string): Promise<JobRecord | null>;
   listByStatus(status?: JobStatus, limit?: number): Promise<JobRecord[]>;
   updateStatus(id: string, status: JobStatus, patch?: StatusPatch): Promise<JobRecord>;
 }
 
-export function createPgJobsStore(db: QueryRunner): JobsStore {
+export type ApiJobsStore = JobsStore & { retryDeadLetter(id: string): Promise<JobRecord | null> };
+
+export function createPgJobsStore(db: QueryRunner): ApiJobsStore {
   return {
+    retryDeadLetter: (id) => retryDeadLetter(db, id),
     createOrGetJob: (input) => createOrGetJob(db, input),
     findById: (id) => findById(db, id),
     findByIdempotencyKey: (key) => findByIdempotencyKey(db, key),

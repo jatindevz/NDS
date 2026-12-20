@@ -1,8 +1,9 @@
+import type { JobsOptions } from 'bullmq';
 import type { Logger } from 'pino';
 import { parseJobRequest } from '../jobs/schemas.js';
 
 export type EnqueueableQueue = {
-  add(name: string, data: unknown, opts?: unknown): Promise<{ id?: string | number | null }>;
+  add(name: string, data: unknown, opts?: JobsOptions): Promise<{ id?: string | number | null }>;
 };
 
 /**

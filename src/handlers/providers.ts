@@ -5,6 +5,7 @@
  */
 
 export type ResendSendInput = {
+  deliveryKey?: string;
   from: string;
   to: string;
   subject: string;
@@ -43,5 +44,5 @@ const TRANSIENT_HTTP_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
 
 /** Classifies an HTTP status against the transient/permanent boundary. */
 export function classifyHttpStatus(status: number): ProviderErrorKind {
-  return TRANSIENT_HTTP_STATUSES.has(status) ? 'transient' : 'permanent';
+  return status >= 500 || TRANSIENT_HTTP_STATUSES.has(status) ? 'transient' : 'permanent';
 }

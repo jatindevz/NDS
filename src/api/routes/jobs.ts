@@ -1,13 +1,7 @@
+import { isDeepStrictEqual } from 'node:util';
 import { Router, type RequestHandler } from 'express';
-import type { Logger } from 'pino';
 import { InvalidJobError, parseJobRequest } from '../../jobs/schemas.js';
-import type { EnqueueableQueue } from '../../services/enqueue.js';
-import { enqueueNotification } from '../../services/enqueue.js';
-import {
-  JOB_STATUSES,
-  type JobRecord,
-  type JobsStore,
-} from '../../db/jobs.repository.js';
+import { JOB_STATUSES, type JobRecord, type ApiJobsStore } from '../../db/jobs.repository.js';
 import { ConflictError, NotFoundError, ValidationError } from '../errors.js';
 import { requireBearerToken } from '../middleware/auth.js';
 
@@ -31,12 +25,7 @@ function serializeJob(job: JobRecord): Record<string, unknown> {
   };
 }
 
-export function buildJobsRouter(deps: {
-  store: JobsStore;
-  queue: EnqueueableQueue;
-  logger: Logger;
-  apiKey: string | undefined;
-}): Router {
+export function buildJobsRouter(deps: { store: ApiJobsStore; apiKey: string | undefined }): Router {
   const router = Router();
   const authenticate: RequestHandler = requireBearerToken(deps.apiKey);
   router.use(authenticate);
@@ -44,7 +33,7 @@ export function buildJobsRouter(deps: {
   /**
    * FR1/FR2: enqueue with idempotency. The database unique constraint
    * arbitrates concurrent duplicates; only genuinely new rows reach the
-   * queue, so a client network-retry can never double-send.
+   * outbox. External delivery still needs its own idempotency key.
    */
   router.post('/jobs', (req, res, next) => {
     void (async () => {
@@ -59,35 +48,19 @@ export function buildJobsRouter(deps: {
         throw err;
       }
 
+      // 201 means the job and dispatch intent committed. The worker sends later.
       const { job, created } = await deps.store.createOrGetJob({
         idempotencyKey: parsed.idempotencyKey,
         type: parsed.type,
         payload: parsed.payload,
       });
-      if (!created) {
-        // Duplicate idempotency key: return the existing job, enqueue nothing.
-        res.status(200).json(serializeJob(job));
-        return;
+      if (
+        !created &&
+        (job.type !== parsed.type || !isDeepStrictEqual(job.payload, parsed.payload))
+      ) {
+        throw new ConflictError('key_reused', 'This key already identifies a different request');
       }
-
-      try {
-        await enqueueNotification({ queue: deps.queue, logger: deps.logger }, req.body);
-      } catch (err) {
-        // Insert-then-enqueue gap: the row exists but never entered the queue.
-        // Mark it failed so it is visible and re-triggerable instead of a
-        // silently stuck 'queued' row that nothing will ever process.
-        deps.logger.error({ err, jobId: job.id }, 'enqueue failed after persisting job');
-        const marked = await deps.store.updateStatus(job.id, 'failed', {
-          lastError: `enqueue failed: ${err instanceof Error ? err.message : String(err)}`,
-        });
-        res.status(503).json({
-          error: 'queue_unavailable',
-          message: 'job persisted but could not be queued; retry with the same idempotency_key',
-          job: serializeJob(marked),
-        });
-        return;
-      }
-      res.status(201).json(serializeJob(job));
+      res.status(created ? 201 : 200).json(serializeJob(job));
     })().catch(next);
   });
 
@@ -107,9 +80,7 @@ export function buildJobsRouter(deps: {
       // FR9: dead-letter listing must work; other statuses are filterable too.
       const allowed = JOB_STATUSES.find((s) => s === status);
       if (status !== undefined && !allowed) {
-        throw new ValidationError(
-          `status: must be one of ${JOB_STATUSES.join(', ')}`,
-        );
+        throw new ValidationError(`status: must be one of ${JOB_STATUSES.join(', ')}`);
       }
       const jobs = await deps.store.listByStatus(allowed);
       res.status(200).json({ jobs: jobs.map(serializeJob) });
@@ -122,26 +93,13 @@ export function buildJobsRouter(deps: {
    */
   router.post('/jobs/:id/retry', (req, res, next) => {
     void (async () => {
-      const job = await deps.store.findById(req.params.id ?? '');
-      if (!job) {
-        throw new NotFoundError('job');
-      }
-      if (job.status !== 'dead_letter') {
+      const id = req.params.id ?? '';
+      const updated = await deps.store.retryDeadLetter(id);
+      if (!updated) {
+        const job = await deps.store.findById(id);
+        if (!job) throw new NotFoundError('job');
         throw new ConflictError('not_in_dead_letter', `job is '${job.status}', not 'dead_letter'`);
       }
-      const updated = await deps.store.updateStatus(job.id, 'queued', {
-        attempts: 0,
-        lastError: null,
-      });
-      await enqueueNotification(
-        { queue: deps.queue, logger: deps.logger },
-        {
-          type: job.type,
-          payload: job.payload,
-          idempotency_key: job.idempotencyKey,
-        },
-      );
-      deps.logger.info({ jobId: job.id }, 'dead-lettered job manually requeued');
       res.status(200).json(serializeJob(updated));
     })().catch(next);
   });

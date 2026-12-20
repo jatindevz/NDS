@@ -2,8 +2,7 @@
 
 This document explains **how the system works and why it is built the way it is**.
 Read it top to bottom and you should be able to defend every choice in an
-interview. For operations procedures, see `RUNBOOK.md`. Original design docs:
-`pdr.txt` (requirements FR1–FR9, NFR1–NFR6), `TDR-job-queue-service.md`.
+interview. For operational procedures, see [the runbook](../RUNBOOK.md).
 
 ---
 
@@ -22,7 +21,7 @@ that separate "wrote code" from "understands distributed systems":
 | Hard problem | Where it lives | Section |
 |---|---|---|
 | Exactly-once intent with at-least-once delivery | idempotency keys | §4.1 |
-| The gap between "persisted" and "queued" | insert-before-enqueue | §4.2 |
+| The gap between "persisted" and "queued" | transactional outbox | §4.2 |
 | Retrying vs giving up | transient/permanent classification | §4.3 |
 | Failure visibility | DLQ routing + status mirroring | §4.4 |
 | Trusting inbound data | envelope re-validation, SSRF guard | §4.5 |
@@ -35,8 +34,8 @@ that separate "wrote code" from "understands distributed systems":
 ```
              ┌────────────┐   POST /jobs (bearer auth, zod validation)
  clients ───▶│  API (3000) │──┐
-             └────────────┘  │ 1. INSERT INTO jobs (idempotency_key UNIQUE)
-                             │ 2. queue.add(envelope)          camelCase
+             └────────────┘  │ 1. commit jobs + notification_outbox in Postgres
+                             │ 2. worker publisher leases dispatch and calls queue.add
                              ▼
                    ┌──────────────────┐
                    │ Redis (BullMQ)   │  queue "notifications"
@@ -73,17 +72,14 @@ src/
   jobs/schemas.ts      # wire format (snake_case) + queue envelope (camelCase)
   jobs/backoff.ts      # pure backoff math (unit-tested, no BullMQ import)
   queues/notifications.ts  # queue name, default job options, backoff registration
-  services/enqueue.ts  # validate-then-enqueue (shared by POST /jobs and /retry)
+  services/enqueue.ts  # direct queue helper for queue-only callers
   db/                  # schema.sql, pool client, jobs repository, migrations
   api/                 # express factory, error taxonomy, auth, routes
   handlers/            # delivery channels: email (Resend), webhook (+ SSRF)
   worker/              # processor, status writer, worker factory, shutdown
-scripts/
-  verify-live.mjs      # real queue+worker, no Postgres: 5 live checks
-  send-test-email.mjs  # REAL Resend delivery: npm run email:test -- <addr>
 tests/
-  unit/                # 140 tests, no I/O — fakes for queue/db/provider
-  integration/         # real Redis+Postgres, auto-skip when unreachable
+  unit/                # no I/O — fakes for queue/db/provider
+  integration/         # real Redis and PostgreSQL required for full verification
 Dockerfile             # multi-stage: deps → build → runtime (non-root)
 docker-compose.yml     # redis+postgres always; app profile: migrate→api+worker
 RUNBOOK.md             # operations: start, inspect, DLQ triage, incidents
@@ -125,18 +121,18 @@ end-to-end exactly-once requires receiver-side dedup — which is why the
 webhook handler propagates the key both as an `x-idempotency-key` header and
 inside the body (TDR §8). This trade-off is the Stripe idempotency-key model.
 
-### 4.2 Insert-before-enqueue, and the gap between them
+### 4.2 Transactional outbox
 
-**Design:** the row is persisted *first*, the job enqueued *second*. If
-enqueueing fails (Redis down), the row is marked `failed` with
-`last_error = "enqueue failed: …"` and the client gets **503
-`queue_unavailable`** with the message *"retry with the same idempotency_key"*.
+Submitting a job writes its row and dispatch intent in one PostgreSQL
+statement. A duplicate key returns the original row. A manual retry updates
+only a dead-lettered row and records a fresh dispatch in the same statement.
 
-**Why this order?** Reverse it and a crash between enqueue and insert leaves a
-job running in Redis with no database row — invisible, unstoppable. With
-persist-first, the worst case is a *visible, re-triggerable* orphan, not a
-silent one. The idempotency key makes "just retry the request" safe, so the
-recovery procedure is trivial (RUNBOOK §5.4).
+Each worker polls the outbox. A publisher leases a due row using
+`FOR UPDATE SKIP LOCKED`, releases the database connection, and submits the
+envelope to BullMQ using the dispatch UUID as its job ID. A successful add
+allows it to delete the dispatch. A crash or error leaves the row eligible
+again when the five-second lease expires. BullMQ deduplicates a repeated ID
+while it retains that queue job. External delivery remains at-least-once.
 
 ### 4.3 Retries: transient vs permanent, poison messages, backoff math
 
@@ -192,8 +188,7 @@ job a human should look at lands in one state, queryable via
 `GET /jobs?status=dead_letter`, retriggerable via `POST /jobs/:id/retry`
 (409-guarded to `dead_letter` only; resets attempts + last_error, re-enqueues).
 
-**Row identity:** BullMQ job ids are auto-generated and unrelated to the
-Postgres uuid. The writer resolves rows by the envelope's `idempotencyKey`
+**Row identity:** The first dispatch uses the job UUID and manual retries use fresh UUIDs. The writer resolves rows by the envelope's `idempotencyKey`
 (UNIQUE in Postgres) via `findByIdempotencyKey` on the `JobsStore` interface.
 
 **The never-throw rule — the most important sentence in this doc:** status
@@ -205,7 +200,7 @@ catches everything and logs loudly instead. This also matters because BullMQ
 *swallows exceptions thrown inside event listeners* — an uncaught error there
 would be silently lost. The listener-side design additionally keeps the
 processor pure: it knows nothing about Postgres, so queue-only mode (unit
-tests, `npm run verify`) needs no database.
+tests) needs no database.
 
 **Corresponding risk to admit in an interview:** there is a window where Redis
 says "completed" but Postgres still says "processing" (the write is async).
@@ -282,7 +277,7 @@ crashes its processor every time would stall forever.
   (fail-closed) with constant-time comparison. `/health` is deliberately
   unauthenticated (load balancer probes) and leaks only component names.
 - Error responses use a fixed taxonomy (`validation_failed`, `not_found`,
-  `unauthorized`, `conflict`, `queue_unavailable`) mapped in one middleware
+  `unauthorized`, `conflict`) mapped in one middleware
   (TDR §7); unknown errors become generic 500s without internals leaking.
 - Raw `pg` with parameterized queries everywhere (TDR §12.2) — no ORM, no
   string-interpolated SQL, `22P02`-style errors prevented by the uuid guard.
@@ -313,7 +308,7 @@ transaction (DDL is atomic in Postgres) and is idempotent.
 
 | Route | Auth | Success | Failure modes |
 |---|---|---|---|
-| `POST /jobs` | bearer | 201 created / 200 duplicate | 400 validation, 401, 503 queue_unavailable |
+| `POST /jobs` | bearer | 201 created / 200 duplicate | 400 validation, 401 |
 | `GET /jobs/:id` | bearer | 200 | 404 (incl. malformed uuid — guarded) |
 | `GET /jobs?status=` | bearer | 200 (newest first) | 400 unknown status |
 | `POST /jobs/:id/retry` | bearer | 200 (resets attempts) | 404, 409 not_in_dead_letter |
@@ -325,26 +320,17 @@ unit-tested to assert the camelCase envelope specifically.
 
 ## 7. Testing strategy (NFR1, NFR4) — and why each layer exists
 
-1. **Unit (140 tests, no I/O).** Every boundary is a fake: `JobsStore` in
+1. **Unit (no I/O).** Every boundary is a fake: `JobsStore` in
    memory (mimicking SQL semantics snake_case), fake queue, fake `fetch`.
    Fast and deterministic — they run on every save. Notables: the fake DB
    reuses real SQL shapes (`ON CONFLICT` returns no row on duplicate), the
    SSRF matrix is `it.each` over hostnames/ranges, cross-realm poison
    detection is tested via `err.name`.
-2. **`npm run verify` (5 checks, real Redis, no Postgres).** redis-memory-server
-   boots; the *real* queue, worker, processor, backoff, and status writer run
-   through: happy path (attempt 1), flaky provider (fails 2× → succeeds on
-   attempt 3 with **real backoff**), poison (unrecoverable on attempt 1), and
-   the exact Postgres transition histories
-   (`queued→processing→failed→processing→failed→processing→completed`).
-   Catches the integration bugs fakes can't — e.g. BullMQ pre-incrementing
-   `attemptsMade`.
-3. **Integration (real Redis + Postgres, CI service containers).** Repository
-   SQL semantics, queue round-trip, NFR4 scenario. Auto-skip locally when
-   services are down; CI fails if they silently skip.
-4. **`npm run email:test -- <addr>` (real Resend).** The only test that leaves
-   the machine: real provider API through the production handler path, plus
-   status-history assertions.
+2. **`npm run verify`** runs the order confirmation scenarios with real PostgreSQL
+   and Redis. Only the outbound Resend HTTP request is simulated. The suite
+   exercises duplicate admission, provider retries, dead letters, rollback and
+   recovery after a lost Redis acknowledgement.
+3. **`npm run test:integration`** also covers the repository, Redis client and queue.
 
 ## 8. Delivery topology (NFR5)
 
@@ -381,7 +367,7 @@ In-container URLs (`redis:6379`, `postgres:5432`) replace `localhost` from
 - "How do you prevent duplicate emails?" → §4.1 (and its honest limits)
 - "When does the system give up on a job?" → §4.3, §4.4
 - "What happens if Postgres dies mid-processing?" → §4.4, §4.7, RUNBOOK §6
-- "What happens if Redis dies?" → 503 queue_unavailable path, §4.2, RUNBOOK §6
+- "What happens if Redis dies?" → outbox recovery, §4.2, RUNBOOK §5.2
 - "A job keeps failing but never dead-letters — why?" → poison needs the DLQ
   check to include `UnrecoverableError` (exhaustion alone misses it), §4.4
 - "Why is your backoff jittered?" → thundering herd on retry, §4.3

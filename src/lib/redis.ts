@@ -14,13 +14,16 @@ export function buildRedisOptions(opts: {
   url: string;
   connectTimeoutMs: number;
   keyPrefix?: string;
+  keepReconnecting?: boolean;
 }): RedisOptions {
   const url = new URL(opts.url);
   return {
     host: url.hostname,
     port: url.port ? Number(url.port) : 6379,
-    username: url.username || undefined,
-    password: url.password || undefined,
+    username: decodeURIComponent(url.username) || undefined,
+    ...(url.protocol === 'rediss:' ? { tls: {} } : {}),
+    db: Number(url.pathname.slice(1) || 0),
+    password: decodeURIComponent(url.password) || undefined,
     lazyConnect: true,
     maxRetriesPerRequest: null,
     connectTimeout: opts.connectTimeoutMs,
@@ -29,14 +32,11 @@ export function buildRedisOptions(opts: {
     // ioredis v6: retryStrategy(times) returns the next delay in ms;
     // returning null stops reconnecting for good.
     retryStrategy: (retries: number): number | null => {
-      if (retries > DEFAULT_MAX_RECONNECT_RETRIES) {
+      if (!opts.keepReconnecting && retries > DEFAULT_MAX_RECONNECT_RETRIES) {
         return null; // give up: surface the failure instead of retrying forever
       }
-      const delay = Math.min(
-        DEFAULT_RECONNECT_BASE_MS * 2 ** retries,
-        DEFAULT_RECONNECT_MAX_MS,
-      );
-      // Full jitter avoids thundering-herd reconnects across many workers.
+      const delay = Math.min(DEFAULT_RECONNECT_BASE_MS * 2 ** retries, DEFAULT_RECONNECT_MAX_MS);
+      // Half jitter avoids thundering-herd reconnects across many workers.
       return Math.round(delay * (0.5 + Math.random() / 2));
     },
   };
@@ -52,12 +52,19 @@ export async function createRedisClient(opts: {
   connectTimeoutMs: number;
   logger: Logger;
   keyPrefix?: string;
+  keepReconnecting?: boolean;
 }): Promise<Redis> {
   const client = new Redis(buildRedisOptions(opts));
-  // Without a listener, an ioredis 'error' event crashes the process.
+  // Record connection failures even when no command is waiting for a reply.
   client.on('error', (err: Error) =>
     opts.logger.error({ err, component: 'redis' }, 'redis client error'),
   );
+  // ioredis can emit the authentication error before connect() rejects with a generic close.
+  let startupError: Error | undefined;
+  const captureStartupError = (err: Error) => {
+    startupError = err;
+  };
+  client.once('error', captureStartupError);
   try {
     await client.connect();
     const pong = await client.ping();
@@ -65,8 +72,10 @@ export async function createRedisClient(opts: {
       throw new Error(`unexpected PING response: ${pong}`);
     }
   } catch (err) {
-    await client.quit().catch(() => client.disconnect());
-    throw err;
+    client.disconnect();
+    throw startupError ?? err;
+  } finally {
+    client.off('error', captureStartupError);
   }
   return client;
 }

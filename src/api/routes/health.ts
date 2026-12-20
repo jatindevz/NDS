@@ -1,3 +1,4 @@
+import { withTimeout } from '../../lib/timeout.js';
 import { Router, type RequestHandler } from 'express';
 import type { QueryRunner } from '../../db/jobs.repository.js';
 import { pingDatabase } from '../../db/client.js';
@@ -17,8 +18,8 @@ export function buildHealthRouter(deps: { db: QueryRunner; redis: PingableRedis 
   // it and must not need credentials.
   router.get('/health', (async (_req, res) => {
     const [redis, postgres] = await Promise.allSettled([
-      deps.redis.ping(),
-      pingDatabase(deps.db),
+      withTimeout(deps.redis.ping(), 2000, 'Redis timeout'),
+      withTimeout(pingDatabase(deps.db), 2000, 'Database timeout'),
     ]);
     const redisOk = redis.status === 'fulfilled' && redis.value === 'PONG';
     const body: Record<string, string> = {

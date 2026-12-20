@@ -17,11 +17,11 @@ const envSchema = z.object({
   /** Static bearer token guarding the API (TDR §11). Unset => API rejects all requests (fail-closed). */
   API_KEY: z.string().min(16).optional(),
   /** From-address for outbound email; required for the email handler to deliver. */
-  EMAIL_FROM: z.string().min(3).optional(),
+  EMAIL_FROM: z.preprocess(v => v === '' ? undefined : v, z.string().min(3).optional()),
   WEBHOOK_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(60_000).default(10_000),
   /**
    * Global delivery throttle: max jobs the worker starts per second
-   * (idea.txt: "max 10 jobs/sec"). Excess jobs stay in Redis; providers are
+   * (default 10). Excess jobs stay in Redis; providers are
    * what actually get protected. Per-destination grouping is a stretch goal.
    */
   RATE_LIMIT_PER_SEC: z.coerce.number().int().min(1).max(10_000).default(10),

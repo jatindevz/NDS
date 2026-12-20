@@ -78,7 +78,9 @@ function captureEvents(worker: Worker): {
   };
 }
 
-describe.skipIf(!redisUp)('notifications queue end-to-end', () => {
+if (!redisUp) throw new Error('Start Redis before running integration tests');
+
+describe('notifications queue end-to-end', () => {
   let client: Redis;
   let queue: Queue;
   const workers: Worker[] = [];
@@ -178,11 +180,5 @@ describe.skipIf(!redisUp)('notifications queue end-to-end', () => {
       expect(job.attemptsMade).toBe(1);
       expect(err?.message).toMatch(/no handler registered for type 'webhook'/);
     });
-  });
-});
-
-describe.skipIf(redisUp)('notifications queue end-to-end (skipped: redis not reachable)', () => {
-  it('documents how to enable this suite', () => {
-    expect(true).toBe(true);
   });
 });
